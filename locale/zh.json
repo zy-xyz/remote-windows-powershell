@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "远程 Windows PowerShell",
+    "description": "通过 winps CLI 在远程 Windows 主机上执行 PowerShell，并双向传输文件。同一工具还提供 MCP 服务器供其他客户端使用。"
+  }
+}
