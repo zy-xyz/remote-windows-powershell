@@ -96,6 +96,10 @@ DSH 插件与 MCP server 的共同底座：同一份业务逻辑，输出一次�
 
 没有配置文件时也能临时用：`WINPS_SSH=user@windows-host winps '1+1'`。
 
+`default` 只在你写了它、或配置里确实存在名为 `windows` 的主机时才生效（后者是老配置的向后兼容兜底）。
+配置里既没有 `default` 也没有 `windows` 主机时，用 `WINPS_HOST=<name>` 或 `WINPS_SSH=user@host` 临时指定，
+两者都没有才报「没有配置 Windows 主机」——不会再去猜一个不存在的 `windows`。
+
 ^^^ps: auto` 会在首次调用时探测远端有没有 pwsh 7，结果写回配置。环境变量覆盖：`WINPS_HOST`、`WINPS_SSH`、`WINPS_PWSH`、`WINPS_CONFIG`。远端需要已开 OpenSSH Server 并配好密钥登录（`BatchMode=yes` 不容忍交互密码）。
 
 ## 实现要点（都是踩出来的）

@@ -138,10 +138,21 @@ func loadConfig() (*config, string) {
 	} else {
 		saveConfig(cfg, path)
 	}
-	if cfg.Default == "" {
+	applyDefaultHost(cfg)
+	return cfg, path
+}
+
+// applyDefaultHost 只在配置里确实存在名为 windows 的主机时才兜底默认主机。
+// 早先无条件把 cfg.Default 写成 "windows"，会让 resolveTarget 里
+// 「没有配置主机但设了 WINPS_SSH」的分支永远走不到 —— 于是
+// WINPS_SSH=user@host winps ... 报「未知主机 "windows"」（D5）。
+func applyDefaultHost(cfg *config) {
+	if cfg.Default != "" {
+		return
+	}
+	if _, ok := cfg.Hosts["windows"]; ok {
 		cfg.Default = "windows"
 	}
-	return cfg, path
 }
 
 func saveConfig(cfg *config, path string) {
