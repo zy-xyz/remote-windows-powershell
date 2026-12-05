@@ -394,6 +394,29 @@ function checkFileWrite(_args, request) {
   return undefined
 }
 
+// ---------------------------------------------------------------- 两段式披露
+// 常驻只有「验主机」和「执行命令」两个工具；本会话用过其中任意一个之后，
+// 其余工具才在下一个 step 出现。目的是把常驻的工具表压到最小。
+
+/** 第一段（常驻）的工具：host_test 验环境、exec 干活。 */
+const STAGE_ONE_TOOLS = new Set(['winps_host_test', 'winps_exec'])
+/** 已揭示会话的上限；超了淘汰最旧的 id（残留 id 无害，只是别无限增长）。 */
+const MAX_REVEALED_SESSIONS = 512
+
+/**
+ * 揭示状态以会话 id 为键：同一个会话在不同 step 未必是同一个 Session 实例，
+ * 所以不能用对象做 WeakSet 的 key。拿不到字符串 id 时返回 undefined。
+ */
+function sessionIdOf(agent) {
+  try {
+    const session = agent && agent.session
+    const id = session ? session.id : undefined
+    return typeof id === 'string' && id !== '' ? id : undefined
+  } catch {
+    return undefined
+  }
+}
+
 // ---------------------------------------------------------------- 工具表
 
 const HOST_PARAM = {
@@ -419,7 +442,7 @@ const TOOLS = [
     tool: 'winps_host_test',
     verb: 'host_test',
     timeout: 60,
-    description: 'Check one Windows host end to end: SSH reachability, the account it lands as (whoami), computer name, PowerShell version, OS caption and boot time. Read-only, so a green result proves only that read-only commands work. Use it before trusting a new host and as the first step when a command fails in an unexpected way; ok=false names the step that failed.',
+    description: 'Check one Windows host end to end: SSH reachability, the account it lands as (whoami), computer name, PowerShell version, OS caption and boot time. Read-only, so a green result proves only that read-only commands work. Use it before trusting a new host and as the first step when a command fails in an unexpected way; ok=false names the step that failed. This session starts with only winps_host_test and winps_exec on offer: once either one runs, the other winps tools (hosts_list, host_status, file_read, file_write, file_list, output_read, put, get) become available too.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -450,7 +473,7 @@ const TOOLS = [
     verb: 'exec',
     timeout: DEFAULT_TIMEOUT,
     check: checkExec,
-    description: 'Run PowerShell on a remote Windows host and return stdout, stderr and the remote exit code. The script is transferred as UTF-16 base64, so quotes, line breaks, dollar signs, percent signs and non-ASCII text need no escaping: write PowerShell exactly as you would run it locally. A non-zero remote exit code is a normal result, not a tool failure. Output beyond max_lines is cut with the full text kept aside for winps_output_read. Everything must finish inside timeout (max 600s), so long-running work belongs in a scheduled task rather than here.',
+    description: 'Run PowerShell on a remote Windows host and return stdout, stderr and the remote exit code. The script is transferred as UTF-16 base64, so quotes, line breaks, dollar signs, percent signs and non-ASCII text need no escaping: write PowerShell exactly as you would run it locally. A non-zero remote exit code is a normal result, not a tool failure. Output beyond max_lines is cut with the full text kept aside for winps_output_read. Everything must finish inside timeout (max 600s), so long-running work belongs in a scheduled task rather than here. This session starts with only winps_exec and winps_host_test on offer: the first call to either one also unlocks the remaining winps tools (hosts_list, host_status, file_read, file_write, file_list, output_read, put, get).',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -707,9 +730,36 @@ const TOOLS = [
 
 export function apply(ctx, config) {
   const binary = binaryOf(config)
+  /** 已经用过第一段工具的会话 id。进程内状态，不持久化。 */
+  const revealed = new Set()
+
+  const reveal = (id) => {
+    if (id === undefined) return
+    // 重新插入，让最近用过的会话排在末尾，淘汰时从最旧的开始
+    revealed.delete(id)
+    revealed.add(id)
+    while (revealed.size > MAX_REVEALED_SESSIONS) {
+      const oldest = revealed.values().next().value
+      revealed.delete(oldest)
+    }
+  }
+
+  /**
+   * 第二段的 when。这个回调抛错会让整个 step preparation 失败，
+   * 所以任何异常都按「还没揭示」处理。
+   */
+  const isRevealed = (context) => {
+    try {
+      const id = sessionIdOf(context && context.agent)
+      return id !== undefined && revealed.has(id)
+    } catch {
+      return false
+    }
+  }
 
   for (const entry of TOOLS) {
-    ctx.tools.register({
+    const alwaysVisible = STAGE_ONE_TOOLS.has(entry.tool)
+    const definition = {
       name: entry.tool,
       description: entry.description,
       parameters: entry.parameters,
@@ -723,6 +773,8 @@ export function apply(ctx, config) {
         render: (_args, value) => [{ type: 'text', text: renderValue(entry, value) }],
       },
       async execute(args, exec) {
+        // 「用过就揭示」：入口即标记，不等结果——命令报错或参数被拒也要解锁第二段。
+        if (alwaysVisible) reveal(sessionIdOf(exec && exec.agent))
         const input = args && typeof args === 'object' ? args : {}
         const request = typeof entry.build === 'function' ? entry.build(input) : { ...input }
         const problem = typeof entry.check === 'function' ? entry.check(input, request) : undefined
@@ -732,6 +784,9 @@ export function apply(ctx, config) {
         const result = await runCli(binary, entry.verb, request, budget, exec && exec.signal)
         return readEnvelope(entry.verb, result)
       },
-    })
+    }
+    // 第一段常驻；其余注册时挂 when，本会话用过第一段才在下一个 step 出现。
+    if (alwaysVisible) ctx.tools.register(definition)
+    else ctx.tools.register(definition, { when: isRevealed })
   }
 }
