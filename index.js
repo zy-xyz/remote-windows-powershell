@@ -398,12 +398,12 @@ function checkFileWrite(_args, request) {
 
 const HOST_PARAM = {
   type: 'string',
-  description: 'Target host name from winps_hosts_list. Omit for the configured default host. A name outside the configuration is an error (the tool never guesses a host).',
+  description: 'Host name from winps_hosts_list; omit for the default. An unknown name is an error, never a guess.',
 }
 
 const TIMEOUT_PARAM = {
   type: 'integer',
-  description: 'Local wait budget in seconds, including the SSH handshake. Default 300, min 1, max 600 (out-of-range values are clamped, not rejected). Reaching the budget is not a failure: the result carries timeout=true and exit_code=-1.',
+  description: 'Seconds before giving up (default 300, clamped to 1-600). Timing out is a result, not an error: timeout=true, exit_code=-1.',
 }
 
 const TOOLS = [
