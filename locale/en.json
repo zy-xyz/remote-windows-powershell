@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Remote Windows PowerShell",
-    "description": "Runs PowerShell on a remote Windows host and moves files to and from it, through the winps CLI. Also ships an MCP server for other clients."
+    "description": "Runs PowerShell on remote Windows hosts and reads, writes, lists and moves files there through the winps CLI: exec, file_read, file_write, file_list, output_read, put and get, plus host_test and host_status for picking and checking a host. The same binary also serves an MCP server for other clients."
   }
 }

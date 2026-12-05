@@ -2,7 +2,7 @@
 
 在 Linux 上像 `ssh` 一样驱动 Windows 的 PowerShell。
 
-命令行二进制叫 **winps**；仓库本身是一个 **DSH Host 插件 bundle**，装进 DSH 后工具表里直接出现 `winps_run` / `winps_put` / `winps_get` / `winps_hosts`。同一个二进制还有 `winps mcp` 子命令，供其他 MCP 客户端使用。
+命令行二进制叫 **winps**；仓库本身是一个 **DSH Host 插件 bundle**，装进 DSH 后工具表里直接出现 `winps_hosts_list` / `winps_host_test` / `winps_host_status` / `winps_exec` / `winps_file_read` / `winps_file_write` / `winps_file_list` / `winps_output_read` / `winps_put` / `winps_get`（旧名 `winps_run` / `winps_hosts` 保留为弃用别名）。同一个二进制还有 `winps mcp` 子命令，供其他 MCP 客户端使用。
 
 ## 为什么
 
@@ -18,9 +18,9 @@
 
 ## 安装 CLI
 
-无运行时依赖，单个静态二进制：
+无**必需**运行时依赖，单个静态二进制（`iconv` 是可选的兜底工具，只用于非 UTF-8 stderr 的转码，缺了也能跑）：
 
-    go build -o bin/winps ./go/cmd/winps     # 需要 Go 1.21+
+    go build -o bin/winps ./go/cmd/winps     # 需要 Go 1.27+（go/go.mod 的 go 指令是 1.27）
     install -m 755 bin/winps ~/workspaces/bin/winps
     export PATH=$PATH:~/workspaces/bin
 
@@ -47,6 +47,41 @@
     --raw                 不注入 preamble 和退出码补丁
 
 退出码跟远端一致：脚本抛错 → 1，`exit 7` → 7，外部程序非零退出也会传导。
+
+### 结构化工具接口（`winps tool`）
+
+DSH 插件与 MCP server 的共同底座：同一份业务逻辑，输出一次性 JSON（见 `docs/TOOL-CONTRACT.md`）。
+插件与 MCP 都只调这一层，不重实现哈希校验、行号切片、截断与 artifact 落盘。
+
+    winps tool hosts_list --json
+    winps tool exec --json --script 'Get-Date'
+    winps tool file_read --json --path 'C:\logs\a.log' --offset 1 --limit 100
+    winps tool file_write --json --path 'C:\tmp\a.txt' --content 'hi'
+    winps tool output_read --json --artifact-id <run_id> --grep ERROR
+
+    # 参数走管道更好用（script / content 里常有换行、引号、中文，别塞 argv）：
+    echo '{"script":"Get-Process | Select -First 3","max_lines":200}' | winps tool exec --json
+
+- verb：`hosts_list` / `host_test` / `host_status` / `exec` / `file_read` / `file_write` /
+  `file_list` / `output_read` / `put` / `get`（`run`、`hosts` 是弃用别名）。
+- 参数：命令行 flag，或从 stdin 读一个 JSON 对象（管道自动读，JSON 里出现的键覆盖 flag）。
+- 成功：stdout 一个 JSON 对象；**远端非零退出仍算成功**（进程退 0，真实码在 `exit_code` 里）；
+  本机等待超时同样算成功，`timeout=true`、`exit_code=-1`。
+- 本机侧失败（未知 verb、主机未配置、**ssh 建连/认证失败**、哈希不一致、参数非法）：进程退出码 1；
+  `--json` 时 stdout 是 `{"error":"<最短可行动信息>"}`，人类模式打一行 `[exit=error] <tool>: <message>` 到 stderr。
+- `exec` 超过 `max_lines`（默认 200）会把完整输出落到 `$TMPDIR/winps-artifacts/<run_id>.txt`
+  （保留 7 天），返回 `truncated=true` 与 `artifact_id`，用 `output_read` 翻页或 `--grep` 过滤。
+- 不带 `--json` 时输出人类可读文本，方便手工排查。
+- **解析错误（ParserError）的编码**：PowerShell 先整段解析、再执行，语法错误发生在 preamble
+  设置 UTF-8 之前，所以 pwsh 7 会用控制台代码页（中文 Windows 上是 GBK）写 stderr，并带 ANSI 颜色码。
+  处理顺序：先剥 ANSI；若仍是非法 UTF-8 且判定为解析错误，用一次**只解析不执行**的远端调用
+  （`Parser::ParseFile`）在 UTF-8 会话里重讲同一条消息（零副作用）；再不行就问一次远端的**控制台代码页**
+  （`chcp`，可用 `WINPS_CONSOLE_CODEPAGE` 强制指定），**只有确认到已知代码页才用 `iconv` 按它转码**；
+  代码页不明时一律把坏字节无损转义成 `\xNN`，不做猜测 —— 拿 GB18030 去猜 cp1252 会把 `Grüße` 变成错字。
+  **传输类工具（`put` / `get` / `file_write` 与脚本上传）的错误文案**在转码或转义后会附一行说明
+  （「已按控制台代码页 936 转码」/「已按 \xNN 无损转义」）；`exec` 的 `stderr` 保持「命令自己的输出」
+  语义，不注入这行说明，出现 `\xNN` 即表示那段字节不是 UTF-8。**保证：`exec` 的 `stderr` 与所有工具
+  错误文案都是合法 UTF-8、不含 U+FFFD**（`stdout` 原样透传，不做编码校验）。
 
 ## 配置
 
@@ -79,7 +114,7 @@
 
 ## MCP 服务器（DSH 之外的客户端）
 
-DSH 内部走原生工具，不经过 MCP；`winps mcp` 只为别的 MCP 客户端保留，暴露 `run` / `put` / `get` / `hosts`：
+DSH 内部走原生工具，不经过 MCP；`winps mcp` 只为别的 MCP 客户端保留，广播同一套 10 个 `winps_*` 工具（老的裸名 `run` / `put` / `get` / `hosts` 仍被接受，只是不再出现在工具表里）：
 
     - insert:
         - id: mcp-remote-windows-powershell
@@ -91,12 +126,15 @@ DSH 内部走原生工具，不经过 MCP；`winps mcp` 只为别的 MCP 客户�
             args: ["mcp"]
             toolCallTimeoutMs: 360000
 
-MCP 模式下 `fail()` 会变成一次工具调用失败（`isError: true`）而不是杀掉 server；PowerShell 的 CRLF 会被规整成 LF，ssh 的 post-quantum 警告也会被过滤。
+每次 `tools/call` 都是一次 `winps tool <verb> --json` 子进程，参数走 stdin JSON；结果同时给 `content` 文本与 `structuredContent`，本机侧失败是 `isError: true`（远端非零退出仍是正常结果，看 `exit_code`）。PowerShell 的 CRLF 会被规整成 LF，ssh 的 post-quantum 警告也会被过滤。
 
 ## 目录结构
 
     cmd 之外的部分就是 DSH 插件包（package.json / cordis.patch.yml / index.js / locale / icon.svg）
-    go/cmd/winps/        Go 源码：main.go（CLI）、mcp.go（MCP stdio server）
+    go/cmd/winps/main.go          人用 CLI + stderr 净化层（CLIXML / ANSI / 代码页兜底）
+    go/cmd/winps/tool.go          winps tool <verb>：10 个契约工具、artifact、output_read
+    go/cmd/winps/mcp.go           MCP stdio server（内部只 spawn winps tool）
+    go/cmd/winps/stderr_test.go   stderr 解码的离线回归用例（不需要 Windows 主机）
     go/go.mod
 
 ## 限制

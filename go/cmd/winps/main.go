@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -60,6 +62,9 @@ type target struct {
 	timeout time.Duration
 	cfgPath string
 	cfg     *config
+	// consoleCP/cpKnown 缓存一次远端控制台代码页探测结果（F2：只有确认过才按它转码）
+	consoleCP string
+	cpKnown   bool
 }
 
 // defaultConfig 是空配置：主机参数属于部署方，不进仓库。
@@ -151,13 +156,19 @@ func saveConfig(cfg *config, path string) {
 }
 
 // inMCPCall 为 true 时，致命错误转成 panic(toolError)，由 MCP 层变成一次工具调用失败，
-// 而不是把整个 stdio server 干掉。
-var inMCPCall bool
+// 而不是把整个 stdio server 干掉；inToolCall 同理，交给 `winps tool` 转成结构化 JSON 错误。
+var (
+	inMCPCall  bool
+	inToolCall bool
+)
 
 func fail(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if inMCPCall {
 		panic(toolError{msg})
+	}
+	if inToolCall {
+		panic(toolFault{msg})
 	}
 	fmt.Fprintf(os.Stderr, "%s: %s\n", progName, msg)
 	os.Exit(2)
@@ -282,29 +293,12 @@ func runCmd(bin string, args []string, timeout time.Duration, stdin io.Reader) (
 var (
 	clixmlRe = regexp.MustCompile(`(?s)<S S="Error">(.*?)</S>`)
 	ansiRe   = regexp.MustCompile("\x1b\\[[0-9;]*m")
-	htmlPair = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&quot;", "\"", "&apos;", "'", "&amp;", "&")
 )
 
-// decodeStderr 把 PowerShell 5.1 在非 tty 下写出的 CLIXML 错误还原成可读文本。
+// decodeStderr 把 stderr 还原成可读文本：CLIXML 解转义（含 _x005F_ 与 &#39; 实体）、
+// 过滤泄漏的 preamble 行、剥离 ANSI。实现见本文件末尾「stderr 净化」一节（人类 CLI、MCP、tool 三条路径共用）。
 func decodeStderr(raw []byte) string {
-	s := string(raw)
-	if !strings.Contains(s, "#< CLIXML") {
-		return s
-	}
-	parts := clixmlRe.FindAllStringSubmatch(s, -1)
-	if len(parts) == 0 {
-		return s
-	}
-	var b strings.Builder
-	for _, p := range parts {
-		b.WriteString(p[1])
-	}
-	out := b.String()
-	out = strings.ReplaceAll(out, "_x000D__x000A_", "\n")
-	out = strings.ReplaceAll(out, "_x000A_", "\n")
-	out = strings.ReplaceAll(out, "_x000D_", "\n")
-	out = htmlPair.Replace(out)
-	return ansiRe.ReplaceAllString(out, "")
+	return decodeStderrReadable(raw)
 }
 
 // stripSSHNoise 去掉 ssh 客户端本地的提示（主要是 post-quantum 警告），
@@ -327,15 +321,24 @@ func stripSSHNoise(s string) string {
 	return strings.TrimLeft(strings.Join(keep, "\n"), "\n")
 }
 
-func (t *target) exec(remote string, timeout time.Duration) (int, []byte, []byte) {
+// execSoft 与 exec 同一条 ssh 路径，但把超时/进程错误交回调用方（tool 模式要结构化结果）。
+func (t *target) execSoft(remote string, timeout time.Duration) (int, []byte, []byte, error) {
 	code, out, errb, err := runCmd("ssh", t.sshArgs(remote, false), timeout, nil)
+	if err != nil {
+		return code, out, errb, err
+	}
+	return code, out, []byte(stripSSHNoise(string(errb))), nil
+}
+
+func (t *target) exec(remote string, timeout time.Duration) (int, []byte, []byte) {
+	code, out, errb, err := t.execSoft(remote, timeout)
 	if err != nil {
 		if errors.Is(err, errTimeout) {
 			fail("超时（%s）。长任务请改用计划任务，或用 -t 提高上限。", timeout)
 		}
 		fail("无法执行 ssh: %v", err)
 	}
-	return code, out, []byte(stripSSHNoise(string(errb)))
+	return code, out, errb
 }
 
 func preamble(psExe string, lax bool) []string {
@@ -375,28 +378,42 @@ func encodeCommand(script string) string {
 }
 
 // detectPS 决定远端用 pwsh（7.x）还是 powershell.exe（5.1）。
-func (t *target) detectPS(force string) string {
+func (t *target) detectPSSoft(force string) (string, error) {
 	switch force {
 	case "ps5":
-		return "powershell.exe"
+		return "powershell.exe", nil
 	case "ps7":
-		return "pwsh"
+		return "pwsh", nil
 	}
 	if t.ps != "" && t.ps != "auto" {
-		return t.ps
+		return t.ps, nil
 	}
-	_, out, _ := t.exec("command -v pwsh >/dev/null 2>&1 && echo pwsh || echo powershell.exe", 20*time.Second)
+	code, out, _, err := t.execSoft("command -v pwsh >/dev/null 2>&1 && echo pwsh || echo powershell.exe", 20*time.Second)
+	if err != nil {
+		return "", err
+	}
 	exe := "powershell.exe"
-	if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) > 0 {
-		if v := strings.TrimSpace(lines[len(lines)-1]); v != "" {
-			exe = v
+	if code == 0 {
+		if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) > 0 {
+			if v := strings.TrimSpace(lines[len(lines)-1]); v != "" {
+				exe = v
+			}
+		}
+		// 探测失败时不写回配置，避免把错的 exe 固化下来
+		if hc, ok := t.cfg.Hosts[t.name]; ok && hc != nil && hc.PS != exe {
+			hc.PS = exe
+			saveConfig(t.cfg, t.cfgPath)
 		}
 	}
-	if hc, ok := t.cfg.Hosts[t.name]; ok && hc != nil {
-		hc.PS = exe
-		saveConfig(t.cfg, t.cfgPath)
-	}
 	t.ps = exe
+	return exe, nil
+}
+
+func (t *target) detectPS(force string) string {
+	exe, err := t.detectPSSoft(force)
+	if err != nil {
+		fail("探测 PowerShell 失败: %v", err)
+	}
 	return exe
 }
 
@@ -414,37 +431,46 @@ func buildScript(user, psExe string, lax bool) string {
 }
 
 // runViaFile 用于超出命令行长度上限的脚本：先落到远端用户目录再 -File 执行。
-func (t *target) runViaFile(body, psExe string, timeout time.Duration) (int, []byte, []byte) {
+func (t *target) runViaFileSoft(body, psExe string, timeout time.Duration) (int, []byte, []byte, error) {
 	name := fmt.Sprintf("script-%d-%d.ps1", time.Now().UnixNano(), os.Getpid())
 	remoteRel := tmpName + "/" + name
-	t.exec("mkdir -p "+tmpName, 20*time.Second)
+	if _, _, _, err := t.execSoft("mkdir -p "+tmpName, 20*time.Second); err != nil {
+		return -1, nil, nil, err
+	}
 	local := filepath.Join(os.TempDir(), "winps-"+name)
 	payload := append([]byte{0xEF, 0xBB, 0xBF}, []byte(body)...) // BOM 让 5.1 也按 UTF-8 读
 	if err := os.WriteFile(local, payload, 0o600); err != nil {
-		fail("写临时脚本失败: %v", err)
+		return -1, nil, nil, fmt.Errorf("写临时脚本失败: %v", err)
 	}
 	defer os.Remove(local)
 	args := append(t.controlArgs(), "-q", local, t.ssh+":"+remoteRel)
 	code, _, errb, err := runCmd("scp", args, 2*time.Minute, nil)
-	if err != nil || code != 0 {
-		fail("上传脚本失败：%s", decodeStderr(errb))
+	if err != nil {
+		return -1, nil, errb, err
 	}
-	return t.exec(psExe+" "+psFlags+" -File "+remoteRel, timeout)
+	if code != 0 {
+		return -1, nil, errb, fmt.Errorf("上传脚本失败：%s", t.transferStderr(errb))
+	}
+	return t.execSoft(psExe+" "+psFlags+" -File "+remoteRel, timeout)
+}
+
+func (t *target) runViaFile(body, psExe string, timeout time.Duration) (int, []byte, []byte) {
+	code, out, errb, err := t.runViaFileSoft(body, psExe, timeout)
+	if err != nil {
+		fail("%v", err)
+	}
+	return code, out, errb
 }
 
 func (t *target) runScript(script, force string, lax, raw bool, timeout time.Duration) (int, []byte, []byte) {
-	psExe := t.detectPS(force)
-	if timeout <= 0 {
-		timeout = t.timeout
+	_, code, out, errb, err := t.runScriptSoft(script, force, lax, raw, timeout)
+	if err != nil {
+		if errors.Is(err, errTimeout) {
+			fail("超时（%s）。长任务请改用计划任务，或用 -t 提高上限。", timeout)
+		}
+		fail("%v", err)
 	}
-	body := script
-	if !raw {
-		body = buildScript(script, psExe, lax)
-	}
-	if !raw && encodedUnits(body) > encodedLimitUnits {
-		return t.runViaFile(body, psExe, timeout)
-	}
-	return t.exec(psExe+" "+psFlags+" -EncodedCommand "+encodeCommand(body), timeout)
+	return code, out, errb
 }
 
 func stdinIsTTY() bool {
@@ -519,7 +545,11 @@ func cmdPipe(t *target, file string, words []string, force string, lax, raw bool
 		os.Stdout.Write(out)
 	}
 	if len(errb) > 0 {
-		fmt.Fprint(os.Stderr, decodeStderr(errb))
+		text, _ := t.readableStderr(script, errb, lax, raw, timeout)
+		fmt.Fprint(os.Stderr, text)
+		if !strings.HasSuffix(text, "\n") {
+			fmt.Fprintln(os.Stderr)
+		}
 	}
 	return code
 }
@@ -528,74 +558,23 @@ func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-func lastLine(b []byte) string {
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(lines[len(lines)-1])
-}
-
 // putFile 上传并校验字节数；返回给人和 MCP 共用的结果行。
+// 真正实现在 tool.go 的 putFileInfo —— winps tool put 与 MCP 共用同一套逻辑。
 func putFile(t *target, src, dst string) (string, error) {
-	fi, err := os.Stat(src)
-	if err != nil || fi.IsDir() {
-		return "", fmt.Errorf("本地文件不存在：%s", src)
+	r, err := t.putFileInfo(src, dst)
+	if err != nil {
+		return "", err
 	}
-	size := fi.Size()
-	base := filepath.Base(src)
-	t.exec("mkdir -p "+tmpName, 20*time.Second)
-	args := append(t.controlArgs(), "-q", src, t.ssh+":"+tmpName+"/"+base)
-	code, _, errb, err := runCmd("scp", args, t.timeout, nil)
-	if err != nil || code != 0 {
-		return "", fmt.Errorf("上传失败：%s", decodeStderr(errb))
-	}
-	ps := strings.Join([]string{
-		"$t = Join-Path (Join-Path $env:USERPROFILE " + psQuote(tmpName) + ") " + psQuote(base),
-		"$d = " + psQuote(dst),
-		"if (Test-Path -LiteralPath $d -PathType Container) { $d = Join-Path $d " + psQuote(base) + " }",
-		"Move-Item -Force -LiteralPath $t -Destination $d",
-		"(Get-Item -LiteralPath $d).Length",
-	}, "\n")
-	code, out, errb := t.runScript(ps, "auto", false, false, t.timeout)
-	if code != 0 {
-		return "", fmt.Errorf("远端落盘失败：%s", decodeStderr(errb))
-	}
-	remote := lastLine(out)
-	if n, perr := strconv.ParseInt(remote, 10, 64); perr != nil || n != size {
-		return "", fmt.Errorf("大小校验不一致：本地 %d 字节，远端 %s", size, remote)
-	}
-	return fmt.Sprintf("%s -> %s (%d 字节，已校验)", src, dst, size), nil
+	return fmt.Sprintf("%s -> %s (%d 字节，已校验)", src, r.Path, r.Bytes), nil
 }
 
-// getFile 下载并校验字节数。
+// getFile 下载并校验字节数；真正实现在 tool.go 的 getFileInfo。
 func getFile(t *target, src, dst string) (string, error) {
-	base := filepath.Base(strings.ReplaceAll(src, "\\", "/"))
-	t.exec("mkdir -p "+tmpName, 20*time.Second)
-	ps := strings.Join([]string{
-		"$s = " + psQuote(src),
-		"$t = Join-Path (Join-Path $env:USERPROFILE " + psQuote(tmpName) + ") " + psQuote(base),
-		"Copy-Item -Force -LiteralPath $s -Destination $t",
-		"(Get-Item -LiteralPath $t).Length",
-	}, "\n")
-	code, out, errb := t.runScript(ps, "auto", false, false, t.timeout)
-	if code != 0 {
-		return "", fmt.Errorf("远端读取失败：%s", decodeStderr(errb))
+	r, err := t.getFileInfo(src, dst)
+	if err != nil {
+		return "", err
 	}
-	expect := lastLine(out)
-	outPath := dst
-	if fi, serr := os.Stat(dst); serr == nil && fi.IsDir() {
-		outPath = filepath.Join(dst, base)
-	}
-	args := append(t.controlArgs(), "-q", t.ssh+":"+tmpName+"/"+base, outPath)
-	code, _, errb, err := runCmd("scp", args, t.timeout, nil)
-	if err != nil || code != 0 {
-		return "", fmt.Errorf("下载失败：%s", decodeStderr(errb))
-	}
-	if n, perr := strconv.ParseInt(expect, 10, 64); perr != nil || n != fileSize(outPath) {
-		return "", fmt.Errorf("大小校验不一致：远端 %s 字节，本地 %d", expect, fileSize(outPath))
-	}
-	return fmt.Sprintf("%s -> %s (%d 字节，已校验)", src, outPath, fileSize(outPath)), nil
+	return fmt.Sprintf("%s -> %s (%d 字节，已校验)", src, r.Path, r.Bytes), nil
 }
 
 func cmdPut(t *target, src, dst string) int {
@@ -654,6 +633,7 @@ func usage() {
 		"  winps put ./a.zip 'D:\\work\\a.zip'",
 		"  winps get 'C:\\logs\\x.log' ./x.log",
 		"  winps hosts                   列出主机",
+		"  winps tool <verb> --json      结构化工具接口（verbs 见 winps tool）",
 		"  winps mcp                     MCP stdio server（给 agent 当工具用）",
 		"",
 		"选项：-m/--host  -f/--file  --ps auto|ps7|ps5  -t/--timeout  --lax  --raw",
@@ -669,6 +649,11 @@ func main() {
 
 	if len(args) > 0 && (args[0] == "hosts" || args[0] == "list") {
 		os.Exit(cmdHosts(cfg))
+	}
+
+	// 结构化工具接口：DSH 插件与 MCP server 的共同底座，输出与 OneSSH 同形的 JSON
+	if len(args) > 0 && args[0] == "tool" {
+		os.Exit(cmdTool(cfg, cfgPath, args[1:]))
 	}
 
 	// MCP stdio 服务器：工具表里暴露 winps_run / winps_put / winps_get / winps_hosts
@@ -736,4 +721,342 @@ func main() {
 		*file = "-"
 	}
 	os.Exit(cmdPipe(t, *file, words, *ps, *lax, *rawFlag, limit))
+}
+
+// ---------------------------------------------------------------- stderr 净化
+//
+// 为什么需要这一层（D1 的根因）：
+//   - PowerShell 把 -EncodedCommand 的整段文本先完整解析、再执行。语法错误发生在
+//     任何语句运行之前，因此 preamble 里那两行 [Console]::OutputEncoding = UTF8 永远没机会执行。
+//   - 于是 pwsh 7 用控制台代码页（中文 Windows 上是 CP936/GBK）把 ParserError 写进 stderr，
+//     悬空的 UTF-8 解码在 Go 侧 json.Marshal 时被替换成 U+FFFD（每个坏字节一个）。
+//   - 同理 $PSStyle.OutputRendering='PlainText' 也没执行，所以解析错误还带着 ANSI 颜色码。
+//     证据：同一主机上 throw / Write-Error / 命令未找到（preamble 已生效）中文完全正常，
+//     只有解析错误坏；英文脚本同样坏 → 与脚本语言无关，是本机化消息的渲染路径问题。
+//
+// 因此解析错误无法只靠 PowerShell 侧修（preamble 不可能先于解析执行），这里做「先判后补」：
+//  1. 只要 stderr 仍是非法 UTF-8 且像解析错误，就用一次只解析不执行的远端调用
+//     （Parser::ParseFile）在已切到 UTF-8 的会话里把同一条消息重讲一遍 —— 零副作用；
+//  2. 拿不到就用本机 iconv 按 GB18030 兜底转码（可选外部工具，缺失则跳过）；
+//  3. 仍然不行就把坏字节转义成十六进制字面量，绝不让 U+FFFD 出现在返回体里。
+//
+// clixmlEscapeRe 匹配 CLIXML 的 _xHHHH_ 转义（下划线本身被转义成 _x005F_）。
+var clixmlEscapeRe = regexp.MustCompile(`_x([0-9A-Fa-f]{4})_`)
+
+// clixmlTagRe 匹配残留的 CLIXML 标签片段（Objs / S 等）。
+var clixmlTagRe = regexp.MustCompile(`</?(Objs|S|Props|Obj|I32)[^>]*>`)
+
+// entityRe 匹配 XML 命名实体与数字实体（PS 5.1 会把单引号写成 &#39;）。
+var entityRe = regexp.MustCompile(`&(#[0-9]+|#[xX][0-9A-Fa-f]+|lt|gt|quot|apos|amp);`)
+
+// unescapeCLIXML 还原 CLIXML 文本转义与 XML 实体。
+// 单趟扫描：_x005F_x000D_ 会先还原 _x005F_ 得到字面 _x000D_，不会被二次解码。
+func unescapeCLIXML(s string) string {
+	if strings.Contains(s, "_x") {
+		s = clixmlEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
+			n, err := strconv.ParseUint(m[2:6], 16, 32)
+			if err != nil {
+				return m
+			}
+			return string(rune(n))
+		})
+	}
+	if strings.Contains(s, "&") {
+		s = entityRe.ReplaceAllStringFunc(s, func(m string) string {
+			body := strings.TrimSuffix(strings.TrimPrefix(m, "&"), ";")
+			switch body {
+			case "lt":
+				return "<"
+			case "gt":
+				return ">"
+			case "quot":
+				return "\""
+			case "apos":
+				return "'"
+			case "amp":
+				return "&"
+			}
+			if strings.HasPrefix(body, "#x") || strings.HasPrefix(body, "#X") {
+				if n, err := strconv.ParseUint(body[2:], 16, 32); err == nil {
+					return string(rune(n))
+				}
+				return m
+			}
+			if strings.HasPrefix(body, "#") {
+				if n, err := strconv.ParseUint(body[1:], 10, 32); err == nil {
+					return string(rune(n))
+				}
+			}
+			return m
+		})
+	}
+	// CLIXML 用 _x000D_/_x000A_ 表示 CRLF，统一成 LF
+	return strings.ReplaceAll(s, "\r\n", "\n")
+}
+
+// preambleNoise 列出我们注入脚本的每一行（两种 ps、两种 lax 的并集），
+// 这些行只会出现在 CLIXML 的错误上下文里，属于实现泄漏，不该给调用方看到。
+func preambleNoise() map[string]bool {
+	set := map[string]bool{}
+	for _, lax := range []bool{false, true} {
+		for _, exe := range []string{"powershell.exe", "pwsh"} {
+			for _, line := range preamble(exe, lax) {
+				if t := strings.TrimSpace(line); t != "" {
+					set[t] = true
+				}
+			}
+		}
+	}
+	for _, extra := range []string{
+		"$__ok = $?",
+		"$__lc = $global:LASTEXITCODE",
+		"if (-not $__ok) { exit 1 }",
+		"if ($__lc) { exit $__lc }",
+	} {
+		set[extra] = true
+	}
+	return set
+}
+
+// stripPreambleNoise 去掉泄漏进来的注入语句、残留标签与 PS 的定位块。
+func stripPreambleNoise(s string) string {
+	noise := preambleNoise()
+	lines := strings.Split(s, "\n")
+	keep := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" && len(keep) > 0 && strings.TrimSpace(keep[len(keep)-1]) == "" {
+			continue // 折叠连续空行
+		}
+		if noise[trimmed] {
+			continue
+		}
+		if trimmed == "#< CLIXML" || strings.HasPrefix(trimmed, "__WINPS_META__") {
+			continue
+		}
+		// PS 的定位块（At line: / + CategoryInfo / ~~~）对调用方没有价值，只留真正的消息
+		if isPSErrorNoise(trimmed) {
+			continue
+		}
+		if trimmed == "" && len(keep) == 0 {
+			continue
+		}
+		keep = append(keep, line)
+	}
+	return strings.TrimRight(strings.Join(keep, "\n"), "\n")
+}
+
+// decodeStderrReadable 把原始 stderr 变成可直接阅读的文本：
+// ANSI 一律剥掉（解析错误路径没有 preamble，pwsh 7 会带颜色码）；
+// 只有 CLIXML 才做转义还原与噪音过滤，普通程序输出原样保留。
+func decodeStderrReadable(raw []byte) string {
+	s := string(raw)
+	out := s
+	if strings.Contains(s, "#< CLIXML") {
+		if parts := clixmlRe.FindAllStringSubmatch(s, -1); len(parts) > 0 {
+			var b strings.Builder
+			for _, p := range parts {
+				b.WriteString(p[1])
+			}
+			out = b.String()
+		}
+		out = clixmlTagRe.ReplaceAllString(out, "")
+		out = unescapeCLIXML(out)
+		out = stripPreambleNoise(out)
+	}
+	return ansiRe.ReplaceAllString(out, "")
+}
+
+// looksLikeParserError 只认 ASCII 的类型名，避免被本机化文本或乱码影响判断。
+func looksLikeParserError(s string) bool {
+	return strings.Contains(s, "ParserError") || strings.Contains(s, "ParseException")
+}
+
+// escapeInvalidBytes 把非法 UTF-8 字节转成十六进制字面量：信息不丢，也不会变成 U+FFFD。
+func escapeInvalidBytes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+			i++
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
+
+// consoleCodePageEnc 把 Windows 控制台代码页映射到 iconv 的源编码名。
+// 只映射能确定对应关系的；未知代码页一律不转码 —— 宁可用无损 \xNN，也不静默替换字符。
+var consoleCodePageEnc = map[string]string{
+	"936":   "GB18030", // 简体中文（GBK/CP936），GB18030 是其超集
+	"54936": "GB18030",
+	"20936": "GB18030",
+	"950":   "BIG5",
+	"932":   "CP932",
+	"949":   "CP949",
+	"1361":  "JOHAB",
+	"1250":  "CP1250",
+	"1251":  "CP1251",
+	"1252":  "CP1252",
+	"874":   "CP874",
+	"437":   "CP437",
+	"850":   "CP850",
+}
+
+var codepageRe = regexp.MustCompile(`[0-9]{3,5}`)
+
+// iconvTo 用本机 iconv 做一次显式转码（可选外部工具，不是必需运行时依赖）。
+func iconvTo(enc, s string) (string, bool) {
+	path, err := exec.LookPath("iconv")
+	if err != nil {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "-f", enc, "-t", "UTF-8")
+	cmd.Stdin = strings.NewReader(s)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return "", false
+	}
+	if !utf8.Valid(out.Bytes()) {
+		return "", false
+	}
+	return out.String(), true
+}
+
+// transcodeKnown 只在【代码页已确认】时按该代码页转码。
+// cp 为空或不在映射表里返回 false，调用方必须走无损转义：
+// 无条件拿 GB18030 去猜会把 cp1252 的 "Grüße" 变成错字（0xFC 0xDF 被当双字节）。
+func transcodeKnown(s, cp string) (string, bool) {
+	enc, ok := consoleCodePageEnc[strings.TrimSpace(cp)]
+	if !ok {
+		return "", false
+	}
+	return iconvTo(enc, s)
+}
+
+// detectConsoleCodePage 问一次远端的控制台代码页。
+// 这条命令不带 -EncodedCommand，因此走的是默认代码页，而不是我们 preamble 设的 65001。
+// 环境变量 WINPS_CONSOLE_CODEPAGE 优先（chcp 不可用时的显式出口）。
+func (t *target) detectConsoleCodePage() (string, bool) {
+	if env := strings.TrimSpace(os.Getenv("WINPS_CONSOLE_CODEPAGE")); env != "" {
+		return env, true
+	}
+	if t.cpKnown {
+		return t.consoleCP, t.consoleCP != ""
+	}
+	t.cpKnown = true
+	if t.ssh == "" {
+		return "", false
+	}
+	code, out, _, err := t.execSoft("chcp.com 2>/dev/null || chcp", 20*time.Second)
+	if err != nil || code != 0 {
+		return "", false
+	}
+	// 中英文 chcp 输出都只取数字：「Active code page: 936」/「活动代码页: 936」
+	if m := codepageRe.FindString(string(out)); m != "" {
+		t.consoleCP = m
+		return m, true
+	}
+	return "", false
+}
+
+// transferStderr 是「没有脚本上下文」的 stderr 出口（scp/ssh/远端落盘失败等）：
+// 解码 → 仅在代码页已确认时转码 → 否则无损转义，并附一行说明，避免静默替换。
+func (t *target) transferStderr(raw []byte) string {
+	text, how := t.readableStderr("", raw, false, false, 0)
+	switch {
+	case strings.HasPrefix(how, "transcoded:"):
+		text += "\n（提示：报告文本不是 UTF-8，已按控制台代码页 " + strings.TrimPrefix(how, "transcoded:") + " 转码）"
+	case how == "escaped":
+		text += "\n（提示：报告文本含非 UTF-8 字节且无法确认代码页，已按 \\xNN 无损转义）"
+	}
+	return text
+}
+
+// reparseForStderr 用「只解析、不执行」的远端调用，把同一条消息在已切到 UTF-8 的会话里
+// 重新讲一遍。前提是调用方已经确认原错误是解析错误（脚本根本没执行），所以零副作用：
+// 这里只调用 Parser::ParseFile，不 Invoke。
+func (t *target) reparseForStderr(script string, lax bool, timeout time.Duration) (string, bool) {
+	if strings.TrimSpace(script) == "" {
+		return "", false
+	}
+	psExe, err := t.detectPSSoft("auto")
+	if err != nil {
+		return "", false
+	}
+	name := fmt.Sprintf("diag-%d-%d.ps1", time.Now().UnixNano(), os.Getpid())
+	remoteRel := tmpName + "/" + name
+	local := filepath.Join(os.TempDir(), "winps-"+name)
+	// 带 BOM：让 5.1 与 7 都按 UTF-8 读这个诊断文件
+	payload := append([]byte{0xEF, 0xBB, 0xBF}, []byte(script)...)
+	if werr := os.WriteFile(local, payload, 0o600); werr != nil {
+		return "", false
+	}
+	defer os.Remove(local)
+	if _, _, _, eerr := t.execSoft("mkdir -p "+tmpName, 20*time.Second); eerr != nil {
+		return "", false
+	}
+	args := append(t.controlArgs(), "-q", local, t.ssh+":"+remoteRel)
+	if code, _, _, serr := runCmd("scp", args, 2*time.Minute, nil); serr != nil || code != 0 {
+		return "", false
+	}
+	defer func() {
+		// 尽力清理，失败不影响结果
+		t.execSoft("rm -f "+tmpName+"/"+name, 20*time.Second)
+	}()
+
+	lines := preamble(psExe, lax)
+	lines = append(lines,
+		"",
+		"$__diag = Join-Path $env:USERPROFILE "+psQuote(remoteRel),
+		"$__tokens = $null",
+		"$__errors = $null",
+		"[System.Management.Automation.Language.Parser]::ParseFile($__diag, [ref]$__tokens, [ref]$__errors) | Out-Null",
+		"if ($__errors -and $__errors.Count -gt 0) {",
+		"  foreach ($__e in $__errors) { [Console]::Error.WriteLine(('line {0}: {1}' -f $__e.Extent.StartLineNumber, $__e.Message)) }",
+		"  exit 1",
+		"}",
+		"exit 0")
+	wrapper := strings.Join(lines, "\n") + "\n"
+	_, _, errb, ferr := t.execSoft(psExe+" "+psFlags+" -EncodedCommand "+encodeCommand(wrapper), timeout)
+	if ferr != nil {
+		return "", false
+	}
+	text := decodeStderrReadable(errb)
+	if strings.TrimSpace(text) == "" || !utf8.ValidString(text) {
+		return "", false
+	}
+	return text, true
+}
+
+// readableStderr 是工具/人类两条路径共用的 stderr 出口：
+// 解码 → 解析错误兜底 → 转义，保证返回体永远是合法 UTF-8 且不含 ANSI。
+func (t *target) readableStderr(script string, raw []byte, lax, rawMode bool, timeout time.Duration) (string, string) {
+	decoded := decodeStderrReadable(raw)
+	if strings.TrimSpace(decoded) == "" {
+		return "", ""
+	}
+	if utf8.ValidString(decoded) {
+		return decoded, "decoded"
+	}
+	if !rawMode && looksLikeParserError(decoded) {
+		if fixed, ok := t.reparseForStderr(script, lax, timeout); ok {
+			return fixed, "reparsed"
+		}
+	}
+	// F2：只有确认了控制台代码页才转码；否则无损转义，绝不猜
+	if cp, ok := t.detectConsoleCodePage(); ok {
+		if fixed, ok := transcodeKnown(decoded, cp); ok {
+			return fixed, "transcoded:" + cp
+		}
+	}
+	return escapeInvalidBytes(decoded), "escaped"
 }

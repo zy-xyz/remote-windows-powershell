@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "远程 Windows PowerShell",
-    "description": "通过 winps CLI 在远程 Windows 主机上执行 PowerShell，并双向传输文件。同一工具还提供 MCP 服务器供其他客户端使用。"
+    "description": "通过 winps CLI 在远程 Windows 主机上执行 PowerShell，并读写、列出、传输文件：exec、file_read、file_write、file_list、output_read、put、get，另有 host_test 与 host_status 用来选主机和查状态。同一个二进制还提供 MCP 服务器给其他客户端。"
   }
 }
