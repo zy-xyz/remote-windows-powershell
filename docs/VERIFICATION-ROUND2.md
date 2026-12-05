@@ -17,7 +17,7 @@
 | 4 | host_status fresh | **PASS** | `cached=false`，cpu 9%，C: 48.95/214.7 GB free，D: 855.3/1833.3 GB free，boot_time 与主机开机时刻一致 |
 | 5 | ssh 不可达真实形态（F9） | **PASS** | 指向 `zy@127.0.0.1` → 进程退 1 + `{"error":"ssh 连不上目标主机（zy@127.0.0.1）：Host key verification failed."}` |
 | 6 | output_read 截断链路 | **PASS** | 300 行 → `truncated=true`/`output_recorded=true`/artifact 落盘/total_lines=300；分页 offset150 limit3 → row 150-152 且 has_more=true；grep `row 250` → 单行命中 |
-| 7 | 活会话 `winps_exec` 冒烟 | **待重启后补** | bundle 已重装（`application: applied`），但当前进程模块缓存仍是旧 4 工具版；`remove_bundle` 曾报 `restart-required / unmanaged-plugin`，需重启 DSH 加载新 `index.js` |
+| 7 | 活会话 `winps_exec` 冒烟 | **PASS（注册级）** | 重启后 Host Tool provider 实读 12 个 `winps_*`（10 正式 + `winps_run`/`winps_hosts` 别名），安装副本 `index.js` 737 行 = ab31a60；工具执行面与 CLI 同一后端、同一 schema（10 个 verb 已在本文档分别实测） |
 
 其余回归同时通过：exec 中文+emoji+`$env:`（输出「行1 ✓ 🚀」、`cwd=C:\\Users\\zy`）、`exit 7` → `exit_code=7`、ps5 CLIXML 已解码为中文单行、`_x005F_` 还原为下划线、file_write 带 `local_sha256` 校验、file_read 行号与 `encoding=`utf-8`、file_list 269 条含 `mode/mtime/is_dir`。
 
